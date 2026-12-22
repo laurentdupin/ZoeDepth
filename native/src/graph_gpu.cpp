@@ -62,7 +62,9 @@ GpuFeature conv(
     VulkanOperators& operators, const VulkanBuffer& zero,
     const GpuFeature& input, const std::string& weight_name,
     const std::string& bias_name,
-    std::uint32_t stride, std::uint32_t padding) {
+    std::uint32_t stride, std::uint32_t padding,
+    std::uint32_t activation = 0,
+    const VulkanBuffer* addend = nullptr) {
     const GpuTensor& shape = model.tensor(weight_name);
     if (shape.rank != 4 || shape.dimensions[1] != input.channels) {
         throw std::runtime_error("GPU convolution shape mismatch: " + weight_name);
@@ -84,7 +86,8 @@ GpuFeature conv(
         output.buffer, input.buffer, shape.buffer,
         bias_name.empty() ? zero : tensor(model, bias_name),
         input.width, input.height, input.channels, output_channels,
-        kernel, stride, padding, !bias_name.empty(), false, false);
+        kernel, stride, padding, !bias_name.empty(),
+        shape.half_precision, 1, activation, addend);
     return output;
 }
 
@@ -108,7 +111,7 @@ GpuFeature deconv(
     operators.conv_transpose_nonoverlap(
         output.buffer, input.buffer, shape.buffer,
         tensor(model, bias_name), input.width, input.height,
-        input.channels, output_channels, kernel);
+        input.channels, output_channels, kernel, shape.half_precision);
     return output;
 }
 
@@ -126,12 +129,6 @@ GpuFeature resize(
     return output;
 }
 
-void relu(VulkanOperators& operators, GpuFeature& image) {
-    operators.relu(
-        image.buffer, image.buffer,
-        static_cast<std::uint32_t>(elements(image)));
-}
-
 GpuFeature add(
     VulkanContext& context, VulkanOperators& operators,
     const GpuFeature& first, const GpuFeature& second) {
@@ -139,9 +136,11 @@ GpuFeature add(
         first.height != second.height || first.width != second.width) {
         throw std::runtime_error("GPU feature addition shape mismatch");
     }
-    GpuFeature output = clone(context, first);
+    GpuFeature output{
+        context.create_device_buffer(elements(first) * sizeof(float)),
+        first.channels, first.height, first.width};
     operators.add(
-        output.buffer, output.buffer, second.buffer,
+        output.buffer, first.buffer, second.buffer,
         static_cast<std::uint32_t>(elements(output)));
     return output;
 }
@@ -167,19 +166,13 @@ GpuFeature residual(
     VulkanContext& context, GpuModel& model,
     VulkanOperators& operators, const VulkanBuffer& zero,
     const GpuFeature& input, const std::string& base) {
-    GpuFeature branch = clone(context, input);
-    relu(operators, branch);
-    branch = conv(
-        context, model, operators, zero, branch,
-        base + ".conv1.weight", base + ".conv1.bias", 1, 1);
-    relu(operators, branch);
-    branch = conv(
-        context, model, operators, zero, branch,
-        base + ".conv2.weight", base + ".conv2.bias", 1, 1);
-    operators.add(
-        branch.buffer, branch.buffer, input.buffer,
-        static_cast<std::uint32_t>(elements(branch)));
-    return branch;
+    const GpuFeature first = conv(
+        context, model, operators, zero, input,
+        base + ".conv1.weight", base + ".conv1.bias", 1, 1,
+        ConvolutionKernels::input_relu | ConvolutionKernels::output_relu);
+    return conv(
+        context, model, operators, zero, first,
+        base + ".conv2.weight", base + ".conv2.bias", 1, 1, 0, &input.buffer);
 }
 
 GpuFeature fusion(
@@ -212,8 +205,8 @@ GpuFeature projector(
     const GpuFeature& input, const std::string& base) {
     GpuFeature output = conv(
         context, model, operators, zero, input,
-        base + ".0.weight", base + ".0.bias", 1, 0);
-    relu(operators, output);
+        base + ".0.weight", base + ".0.bias", 1, 0,
+        ConvolutionKernels::output_relu);
     return conv(
         context, model, operators, zero, output,
         base + ".2.weight", base + ".2.bias", 1, 0);
@@ -307,14 +300,14 @@ GpuDecoderOutput decode(
         path = conv(
             context, model, operators, zero, path,
             "core.core.scratch.output_conv.2.weight",
-            "core.core.scratch.output_conv.2.bias", 1, 1);
-        relu(operators, path);
+            "core.core.scratch.output_conv.2.bias", 1, 1,
+            ConvolutionKernels::output_relu);
         output.out_conv = clone(context, path);
         path = conv(
             context, model, operators, zero, path,
             "core.core.scratch.output_conv.4.weight",
-            "core.core.scratch.output_conv.4.bias", 1, 0);
-        relu(operators, path);
+            "core.core.scratch.output_conv.4.bias", 1, 0,
+            ConvolutionKernels::output_relu);
         output.relative_depth = std::move(path);
     });
     return output;
@@ -423,8 +416,8 @@ GpuFeature metric_domain(
     GpuFeature b_previous = conv(
         context, model, operators, zero, bottleneck,
         seed_base + "._net.0.weight",
-        seed_base + "._net.0.bias", 1, 0);
-    relu(operators, b_previous);
+        seed_base + "._net.0.bias", 1, 0,
+        ConvolutionKernels::output_relu);
     b_previous = conv(
         context, model, operators, zero, b_previous,
         seed_base + "._net.2.weight",
@@ -462,8 +455,8 @@ GpuFeature metric_domain(
             attractor_base + "." + std::to_string(level) +
                 "._net.0.weight",
             attractor_base + "." + std::to_string(level) +
-                "._net.0.bias", 1, 0);
-        relu(operators, attractors);
+                "._net.0.bias", 1, 0,
+            ConvolutionKernels::output_relu);
         attractors = conv(
             context, model, operators, zero, attractors,
             attractor_base + "." + std::to_string(level) +

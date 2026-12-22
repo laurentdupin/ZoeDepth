@@ -228,7 +228,7 @@ public:
             VulkanSemaphore signal = context_.import_d3d12_fence(
                 reinterpret_cast<void*>(request.signal_fence_handle),
                 request.signal_fence_value);
-            VulkanSubmission submission = context_.batch_async(
+            VulkanSubmission submission = context_.sequence_async(
                 std::move(wait), std::move(signal), [&] {
                     context_.acquire_external_image(
                         input, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,

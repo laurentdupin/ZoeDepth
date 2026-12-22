@@ -9,6 +9,7 @@
 #include <stdexcept>
 
 namespace zoe_native {
+#include <inferbridge/vulkan/operators/reduce_range.h>
 
 GpuIo::GpuIo(VulkanContext& context)
     : context_(context),
@@ -16,26 +17,21 @@ GpuIo::GpuIo(VulkanContext& context)
           zoe_preprocess_texture_spv, zoe_preprocess_texture_spv_size,
           {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
            VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
-          {VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT},
           8u * sizeof(std::uint32_t))),
       combine_depth_(context.create_pipeline(
           zoe_combine_depth_buffer_spv, zoe_combine_depth_buffer_spv_size,
           {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
            VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
            VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
-          {VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
-           VK_ACCESS_SHADER_READ_BIT},
           8u * sizeof(std::uint32_t))),
       reduce_minmax_(context.create_pipeline(
           zoe_reduce_minmax_spv, zoe_reduce_minmax_spv_size,
-          {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
-          {VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT}, 4)),
+          {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER}, sizeof(ReduceRangeParameters))),
       normalize_inverse_(context.create_pipeline(
           zoe_normalize_inverse_spv, zoe_normalize_inverse_spv_size, 2, 4)),
       depth_buffer_to_image_(context.create_pipeline(
           zoe_depth_buffer_to_image_spv, zoe_depth_buffer_to_image_spv_size,
-          {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
-          {VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT}, 8)) {
+          {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER}, 8)) {
     preprocess_.set_debug_name("zoedepth_preprocess_texture");
     combine_depth_.set_debug_name("zoedepth_combine_depth_buffer");
     reduce_minmax_.set_debug_name("zoedepth_reduce_minmax");
@@ -115,7 +111,7 @@ void GpuIo::normalize_inverse(VulkanBuffer& depth, std::uint32_t count) {
     if (count == 0u || depth.size() < static_cast<std::uint64_t>(count) * sizeof(float))
         throw std::invalid_argument("invalid ZoeDepth normalization shape");
     VulkanBuffer range = context_.create_device_buffer(2u * sizeof(float));
-    context_.dispatch(reduce_minmax_, {&depth, &range}, &count, sizeof(count), 1);
+    reduce_range(context_, reduce_minmax_, depth, range, count);
     context_.dispatch(normalize_inverse_, {&depth, &range}, &count, sizeof(count),
                       (count + 255u) / 256u);
 }

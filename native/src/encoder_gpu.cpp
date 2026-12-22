@@ -67,8 +67,6 @@ GpuEncoderOutput encoder_gpu(
         ? VulkanBuffer{}
         : context.create_device_buffer(bytes * 3);
     VulkanBuffer& qkv = alias_qkv ? hidden : qkv_storage;
-    VulkanBuffer scores = context.create_device_buffer(
-        std::uint64_t(heads) * tokens * tokens * sizeof(float));
     VulkanBuffer owned_zero;
     if (persistent_zero == nullptr) {
         owned_zero = context.create_device_buffer(
@@ -115,7 +113,7 @@ GpuEncoderOutput encoder_gpu(
                 tensor(
                     model,
                     base + "attn.relative_position_bias_table"),
-                scores, patch_width, patch_height, heads);
+                patch_width, patch_height, heads);
             linear_model(model, operators, normalized, branch,
                 base + "attn.proj.weight",
                 tensor(model, base + "attn.proj.bias"),

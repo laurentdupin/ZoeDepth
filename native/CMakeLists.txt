@@ -54,7 +54,6 @@ if(ZOEDEPTH_WITH_VULKAN)
                 "${SOURCE}" ${INFERBRIDGE_MODEL_SHADER_DEPENDENCIES}
                 "${INFERBRIDGE_MODEL_SHADER_DIR}/indexing.h"
                 "${INFERBRIDGE_MODEL_SHADER_DIR}/gelu_common.glsl"
-                "${INFERBRIDGE_MODEL_SHADER_DIR}/conv2d_common.glsl"
                 "${INFERBRIDGE_MODEL_SHADER_DIR}/linear_common.glsl"
                 "${INFERBRIDGE_MODEL_SHADER_DIR}/project_tokens_common.glsl"
                 "${INFERBRIDGE_MODEL_SHADER_DIR}/conv_transpose_nonoverlap_common.glsl"
@@ -64,46 +63,47 @@ if(ZOEDEPTH_WITH_VULKAN)
             COMMAND "${CMAKE_COMMAND}"
                 "-DINPUT=${SPIRV}" "-DOUTPUT=${HEADER}"
                 "-DVARIABLE=zoe_${NAME}_spv"
-                -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_binary.cmake"
+                -P "${INFERBRIDGE_EMBED_SCRIPT}"
             DEPENDS "${SPIRV}"
-                "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_binary.cmake"
+                "${INFERBRIDGE_EMBED_SCRIPT}"
             VERBATIM)
         set(ZOEDEPTH_SHADER_HEADERS
             ${ZOEDEPTH_SHADER_HEADERS} "${HEADER}" PARENT_SCOPE)
     endfunction()
     foreach(SHADER
             add_scaled add add_position bilinear_align_true
-            bilinear_align_true_image bmm bmm_score_half bmm_value_half
-            conv2d conv2d8 conv2d_half conv2d8_half conv2d_tiled
-            conv2d_tiled4
-            conv_transpose_nonoverlap conv_transpose_nonoverlap4
-            conv_transpose_nonoverlap_half conv_transpose_nonoverlap4_half
-            elementwise gelu layer_norm linear linear16 linear_half
-            linear16_half linear_vec8 linear_vec8_rows24
-            linear_vec8_rows24_half linear_int8_tiled16
+            bilinear_align_true_image
+            elementwise gelu layer_norm linear linear16
+            linear_vec8 linear_vec8_rows24
             prepare_tokens position_bicubic project_tokens
-            project_tokens_half relu softmax_lastdim softmax_lastdim_half
-            group_norm silu nearest concatenate add_channel nchw_tokens
-            geglu attention_scores attention_values preprocess_rgb
+            project_tokens_half relu
+            silu nearest concatenate add_channel nchw_tokens
+            geglu preprocess_rgb
             posterior_sample scale_values depth_output
-            prepare_beit qv_bias relative_bias readout_concat
+            qv_bias relative_table relative_bias relative_bias_half readout_concat
             tokens_to_nchw_plain softplus router_tokens qkv_split
             seed_centers attractor_activate attractor_update
             distribution_depth select_depth)
         zoedepth_compile_shader(${SHADER})
     endforeach()
     zoedepth_compile_shader(preprocess_texture)
-    zoedepth_compile_shader(combine_depth_image)
     zoedepth_compile_shader(combine_depth_buffer)
     zoedepth_compile_shader(reduce_minmax)
     zoedepth_compile_shader(normalize_inverse)
     zoedepth_compile_shader(depth_buffer_to_image)
-    foreach(SHARED_SHADER quantize_rows_int8 linear_int8_tiled
-            layer_norm_parallel)
+    inferbridge_compile_convolution_shaders(
+        PREFIX zoe GENERATED_DIR "${ZOEDEPTH_GENERATED_DIR}"
+        OUT_VAR ZOEDEPTH_SHADER_HEADERS)
+    inferbridge_compile_linear_shaders(
+        PREFIX zoe GENERATED_DIR "${ZOEDEPTH_GENERATED_DIR}"
+        OUT_VAR ZOEDEPTH_SHADER_HEADERS)
+    inferbridge_compile_attention_shaders(
+        PREFIX zoe GENERATED_DIR "${ZOEDEPTH_GENERATED_DIR}"
+        OUT_VAR ZOEDEPTH_SHADER_HEADERS)
+    foreach(SHARED_SHADER layer_norm_parallel)
         inferbridge_compile_native_support_shader(
             NAME "${SHARED_SHADER}" PREFIX zoe
             GENERATED_DIR "${ZOEDEPTH_GENERATED_DIR}"
-            EMBED_SCRIPT "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_binary.cmake"
             OUT_VAR ZOEDEPTH_SHADER_HEADERS)
     endforeach()
 endif()

@@ -23,48 +23,6 @@ bool use_half_precision(std::string_view name) {
         ends_with(name, ".mlp.fc2.weight");
 }
 
-std::uint16_t float_to_half(float value) {
-    std::uint32_t bits = 0;
-    std::memcpy(&bits, &value, sizeof(bits));
-    const std::uint32_t sign = (bits >> 16) & 0x8000u;
-    const std::uint32_t magnitude = bits & 0x7fffffffu;
-    if (magnitude >= 0x7f800000u) {
-        const std::uint32_t payload =
-            magnitude > 0x7f800000u ? 0x0200u : 0u;
-        return static_cast<std::uint16_t>(sign | 0x7c00u | payload);
-    }
-    const int exponent = static_cast<int>(magnitude >> 23) - 127;
-    const std::uint32_t mantissa = magnitude & 0x7fffffu;
-    if (exponent > 15) {
-        return static_cast<std::uint16_t>(sign | 0x7c00u);
-    }
-    if (exponent >= -14) {
-        std::uint32_t rounded =
-            mantissa + 0x0fffu + ((mantissa >> 13) & 1u);
-        std::uint32_t half_exponent =
-            static_cast<std::uint32_t>(exponent + 15);
-        if (rounded & 0x800000u) {
-            rounded = 0;
-            ++half_exponent;
-            if (half_exponent >= 31u) {
-                return static_cast<std::uint16_t>(sign | 0x7c00u);
-            }
-        }
-        return static_cast<std::uint16_t>(
-            sign | (half_exponent << 10) | (rounded >> 13));
-    }
-    if (exponent < -24) {
-        return static_cast<std::uint16_t>(sign);
-    }
-    const std::uint32_t normalized = mantissa | 0x800000u;
-    const std::uint32_t shift =
-        static_cast<std::uint32_t>(-exponent - 1);
-    const std::uint32_t halfway = 1u << (shift - 1u);
-    const std::uint32_t rounded =
-        normalized + halfway - 1u + ((normalized >> shift) & 1u);
-    return static_cast<std::uint16_t>(sign | (rounded >> shift));
-}
-
 }  // namespace
 
 GpuModel::GpuModel(const ModelFile& model, VulkanContext& context) {
@@ -72,26 +30,21 @@ GpuModel::GpuModel(const ModelFile& model, VulkanContext& context) {
     tensors_.reserve(model.tensor_count());
     constexpr std::uint64_t compact_weight_memory_limit =
         13ull * 1024ull * 1024ull * 1024ull;
-    const bool automatic_half = context.float16_storage() &&
+    const bool automatic_half = context.supports_float16() &&
         context.device_local_bytes() <= compact_weight_memory_limit;
     precision_ = inferbridge::native::require_supported_precision(
         inferbridge::native::requested_precision(),
-        {context.float16_storage(), context.supports_packed_int8_dot()},
+        {true, context.supports_packed_int8_dot()},
         automatic_half ? inferbridge::native::Precision::fp16
                        : inferbridge::native::Precision::fp32);
     const bool compact_weights =
-        precision_ == inferbridge::native::Precision::fp16;
+        inferbridge::native::uses_half_weights(precision_, context);
     const std::vector<std::string_view> tensor_names = model.tensor_names();
     inferbridge::native_harness::batch_vulkan_initialization_uploads(
         context, tensor_names,
         [&](std::string_view name) {
             const TensorView& source = model.tensor(name);
-            // INT8 currently retains the source representation and adds a
-            // quantized representation. Budget for both so staging memory
-            // remains bounded during initialization.
-            const std::uint64_t bytes_per_element =
-                precision_ == inferbridge::native::Precision::int8 ? 5u : 4u;
-            return source.elements * bytes_per_element;
+            return source.elements * sizeof(float);
         },
         [&](std::string_view name) {
         const TensorView& source = model.tensor(name);
@@ -100,13 +53,21 @@ GpuModel::GpuModel(const ModelFile& model, VulkanContext& context) {
             throw std::runtime_error(
                 "model tensor is too large: " + std::string(name));
         }
-        const bool half_precision =
-            compact_weights && use_half_precision(name);
+        const bool int8_weight =
+            precision_ == inferbridge::native::Precision::int8 &&
+            ends_with(name, ".weight") && source.rank == 2 && source.dimensions[1] % 4u == 0u;
+        const bool half_precision = compact_weights && !int8_weight &&
+            (use_half_precision(name) || (source.rank == 4 &&
+                name.find("patch_embed") == std::string_view::npos));
         const std::size_t bytes =
-            static_cast<std::size_t>(source.elements) *
-            (half_precision ? sizeof(std::uint16_t) : sizeof(float));
+            static_cast<std::size_t>(source.elements) * sizeof(float);
         GpuTensor destination{
-            context.create_device_buffer(bytes),
+            int8_weight ? VulkanBuffer{}
+                : half_precision
+                ? inferbridge::native::create_half_weight_buffer(
+                      context, source.data,
+                      static_cast<std::size_t>(source.elements))
+                : context.create_device_buffer(bytes),
             {},
             {},
             source.dimensions,
@@ -114,29 +75,15 @@ GpuModel::GpuModel(const ModelFile& model, VulkanContext& context) {
             source.elements,
             half_precision,
         };
-        if (half_precision) {
-            std::vector<std::uint16_t> packed(
-                static_cast<std::size_t>(source.elements));
-            for (std::size_t index = 0; index < packed.size(); ++index) {
-                packed[index] = float_to_half(source.data[index]);
-            }
-            context.upload(destination.buffer, packed.data(), bytes);
-        } else {
+        if (!half_precision && !int8_weight) {
             context.upload(destination.buffer, source.data, bytes);
         }
-        if (precision_ == inferbridge::native::Precision::int8 &&
-            source.rank == 2 && source.dimensions[1] % 4u == 0u) {
-            const auto quantized = inferbridge::native::quantize_int8_rows(
-                source.data, static_cast<std::size_t>(source.dimensions[0]),
-                static_cast<std::size_t>(source.dimensions[1]));
-            destination.int8_buffer = context.create_device_buffer(
-                quantized.packed.size() * sizeof(std::uint32_t));
-            destination.int8_scales = context.create_device_buffer(
-                quantized.scales.size() * sizeof(float));
-            context.upload(destination.int8_buffer, quantized.packed.data(),
-                quantized.packed.size() * sizeof(std::uint32_t));
-            context.upload(destination.int8_scales, quantized.scales.data(),
-                quantized.scales.size() * sizeof(float));
+        if (int8_weight) {
+            inferbridge::native::create_int8_weight_buffers(
+                context, source.data,
+                static_cast<std::size_t>(source.dimensions[0]),
+                static_cast<std::size_t>(source.dimensions[1]),
+                destination.int8_buffer, destination.int8_scales);
         }
         if (!tensors_.emplace(name, std::move(destination)).second) {
             throw std::runtime_error(
